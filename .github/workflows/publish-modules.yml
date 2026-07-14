@@ -1,0 +1,136 @@
+name: Publish Terraform Modules to ACR
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  ACR_NAME: mytestacrfordtcc
+  IMAGE_PREFIX: terraform-modules
+
+jobs:
+  publish:
+    name: Publish Terraform Modules
+    runs-on: self-hosted
+    environment: dev
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Azure Login (UAMI)
+        uses: azure/login@v2
+        with:
+          auth-type: IDENTITY
+          client-id: ${{ secrets.CLIENTID }}
+          tenant-id: ${{ secrets.TENANTID }}
+          subscription-id: ${{ secrets.SUBSCRIPTIONID }}
+
+      - name: Install ORAS
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $OrasVersion = "1.2.0"
+          $BinDir = Join-Path $env:GITHUB_WORKSPACE "bin"
+
+          New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+
+          $ZipFile = Join-Path $env:RUNNER_TEMP "oras.zip"
+
+          Invoke-WebRequest `
+            -Uri "https://github.com/oras-project/oras/releases/download/v$OrasVersion/oras_${OrasVersion}_windows_amd64.zip" `
+            -OutFile $ZipFile
+
+          Expand-Archive `
+            -Path $ZipFile `
+            -DestinationPath $BinDir `
+            -Force
+
+          & "$BinDir\oras.exe" version
+
+      - name: Login to ACR
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          az acr login --name $env:ACR_NAME
+
+      - name: Create Build Directory
+        shell: powershell
+        run: |
+          New-Item `
+            -ItemType Directory `
+            -Force `
+            -Path ".github\acr-build" | Out-Null
+
+      - name: Publish Terraform Modules
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $AcrRegistry = "$($env:ACR_NAME).azurecr.io"
+          $Oras = "$env:GITHUB_WORKSPACE\bin\oras.exe"
+
+          $Modules = Get-ChildItem -Directory | Where-Object {
+            $_.Name -notin @(
+              ".git",
+              ".github",
+              "bin"
+            )
+          }
+
+          foreach ($Module in $Modules) {
+
+            $ModuleName = $Module.Name
+            $ModuleDir  = $Module.FullName
+
+            Write-Host ""
+            Write-Host "Processing module: $ModuleName"
+
+            try {
+              $Tag = git describe --tags --match "$ModuleName-*" --abbrev=0 2>$null
+            }
+            catch {
+              $Tag = $null
+            }
+
+            if (-not :IsNullOrWhiteSpace($Tag)) {
+              $Version = $Tag.Replace("$ModuleName-", "")
+            }
+            else {
+              $Version = (git rev-parse --short HEAD).Trim()
+            }
+
+            Write-Host "Version: $Version"
+
+            $ArtifactName = "$ModuleName-$Version.tgz"
+            $ArtifactPath = Join-Path ".github\acr-build" $ArtifactName
+
+            tar -czf $ArtifactPath `
+              -C $ModuleDir .
+
+            $VersionRef = "${AcrRegistry}/${env:IMAGE_PREFIX}/${ModuleName}:$Version"
+            $LatestRef  = "${AcrRegistry}/${env:IMAGE_PREFIX}/${ModuleName}:latest"
+
+            Write-Host "Publishing: $VersionRef"
+
+            & $Oras push `
+              $VersionRef `
+              "${ArtifactPath}:application/vnd.terraform.module.layer.v1+tar"
+
+            Write-Host "Publishing: $LatestRef"
+
+            & $Oras push `
+              $LatestRef `
+              "${ArtifactPath}:application/vnd.terraform.module.layer.v1+tar"
+
+            Write-Host "Completed module: $ModuleName"
+          }
